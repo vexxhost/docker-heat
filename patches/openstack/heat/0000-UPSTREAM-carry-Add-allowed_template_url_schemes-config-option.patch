@@ -1,0 +1,186 @@
+From 27d5ad0d9d96f959ab2454992ceeec3a9e2c98d6 Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Tue, 8 Dec 2026 20:10:35 +0000
+Subject: [PATCH] UPSTREAM: <carry>: Add allowed_template_url_schemes config
+ option
+
+Add a [DEFAULT] allowed_template_url_schemes ListOpt (defaulting to
+['http', 'https', 'file'] for backwards compatibility) and intersect it
+with the caller's allowed_schemes inside heat.common.urlfetch.get().
+
+Setting allowed_template_url_schemes to an empty list disables all URL
+fetching across template_url, CFN TemplateUrl, nested TemplateResource
+URLs, AWS::CloudFormation::Stack, and local file:// templates referenced
+from environment.d, allowing operators to eliminate the SSRF surface
+when server-side template fetching is not required.
+
+Upstream-Review: https://review.opendev.org/c/openstack/heat/+/1019613
+SecurityImpact
+Assisted-by: Orik (Gemini 4 Neon)
+Change-Id: I34cb23f4f3b00f775c607e9bef77882a72b8d8a2
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 34c538157662c9b674b3cae1e6056c82c245cc3b)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit b2f4d3b3e56942f883271e9a9683495837fab1ac)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit f0de7e4f51f26c16b20aab07a19d1338aa1ba1c1)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 5fb237f5a1b795b28c7bf24533a2d5780b32bd76)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 6ab7cc7495caee0132ba6716c74fc3762ba903f2)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ heat/common/config.py                         | 13 ++++
+ heat/common/urlfetch.py                       | 14 +++--
+ heat/tests/test_urlfetch.py                   | 60 +++++++++++++++++++
+ ...template-url-schemes-b7e4c19a2d8f3051.yaml | 10 ++++
+ 4 files changed, 93 insertions(+), 4 deletions(-)
+ create mode 100644 releasenotes/notes/allowed-template-url-schemes-b7e4c19a2d8f3051.yaml
+
+diff --git a/heat/common/config.py b/heat/common/config.py
+index 12f6c0a30..98f1095ea 100644
+--- a/heat/common/config.py
++++ b/heat/common/config.py
+@@ -92,6 +92,19 @@ service_opts = [
+                  default=60,
+                  min=0,
+                  help=_('Timeout in seconds for template download.')),
++    cfg.ListOpt('allowed_template_url_schemes',
++                default=['http', 'https', 'file'],
++                item_type=cfg.types.String(
++                    choices=['http', 'https', 'file'],
++                    ignore_case=True),
++                help=_('List of URL schemes permitted when fetching templates '
++                       'and nested template resources. Setting this to an '
++                       'empty list disables all URL fetching, including '
++                       'remote HTTP(S) templates and local file:// templates '
++                       'configured in environment.d. User-supplied templates '
++                       'are always restricted to remote schemes (http, '
++                       'https); the file scheme is only honored for '
++                       'operator-configured global environment templates.')),
+     cfg.IntOpt('num_engine_workers',
+                help=_('Number of heat-engine processes to fork and run. '
+                       'Will default to either to 4 or number of CPUs on '
+diff --git a/heat/common/urlfetch.py b/heat/common/urlfetch.py
+index 17e4f3c30..b8d56e473 100644
+--- a/heat/common/urlfetch.py
++++ b/heat/common/urlfetch.py
+@@ -26,6 +26,7 @@ from requests import exceptions
+ from heat.common import exception
+ from heat.common.i18n import _
+ 
++cfg.CONF.import_opt('allowed_template_url_schemes', 'heat.common.config')
+ cfg.CONF.import_opt('max_template_size', 'heat.common.config')
+ 
+ LOG = logging.getLogger(__name__)
+@@ -38,14 +39,19 @@ class URLFetchError(exception.Error, IOError):
+ def get(url, allowed_schemes=('http', 'https')):
+     """Get the data at the specified URL.
+ 
+-    The URL must use the http: or https: schemes.
+-    The file: scheme is also supported if you override
+-    the allowed_schemes argument.
++    The URL must use a scheme permitted by both the caller's
++    allowed_schemes argument and the allowed_template_url_schemes
++    configuration option. The file: scheme is only supported when
++    explicitly included in both.
+     Raise an IOError if getting the data fails.
+     """
+     components = urllib.parse.urlparse(url)
++    configured_schemes = {
++        s.lower() for s in cfg.CONF.allowed_template_url_schemes
++    }
++    effective_schemes = set(allowed_schemes) & configured_schemes
+ 
+-    if components.scheme not in allowed_schemes:
++    if components.scheme not in effective_schemes:
+         raise URLFetchError(_('Invalid URL scheme %s') % components.scheme)
+ 
+     LOG.info('Fetching data from %s', url)
+diff --git a/heat/tests/test_urlfetch.py b/heat/tests/test_urlfetch.py
+index 9cc7ec111..182e6dcba 100644
+--- a/heat/tests/test_urlfetch.py
++++ b/heat/tests/test_urlfetch.py
+@@ -114,3 +114,63 @@ class UrlFetchTest(common.HeatTestCase):
+                                       urlfetch.get, url)
+         self.assertIn("Template exceeds", str(exception))
+         mock_get.assert_called_once_with(url, stream=True, timeout=60)
++
++    def test_allowed_template_url_schemes_empty_disables_all(self):
++        cfg.CONF.set_override('allowed_template_url_schemes', [])
++        mock_get = self.patchobject(requests, 'get')
++        mock_open = self.patchobject(urllib.request, 'urlopen')
++
++        for url, schemes in [
++            ('http://example.com/template', ('http', 'https')),
++            ('https://example.com/template', ('http', 'https')),
++            ('file:///etc/heat/templates/test.yaml',
++             ('http', 'https', 'file')),
++        ]:
++            self.assertRaises(
++                urlfetch.URLFetchError,
++                urlfetch.get, url, allowed_schemes=schemes)
++
++        mock_get.assert_not_called()
++        mock_open.assert_not_called()
++
++    def test_allowed_template_url_schemes_https_only(self):
++        cfg.CONF.set_override('allowed_template_url_schemes', ['https'])
++        mock_get = self.patchobject(requests, 'get')
++        mock_get.return_value = Response(b'{ "foo": "bar" }')
++
++        self.assertRaises(urlfetch.URLFetchError,
++                          urlfetch.get, 'http://example.com/template')
++        self.assertRaises(urlfetch.URLFetchError,
++                          urlfetch.get, 'file:///etc/profile',
++                          allowed_schemes=('http', 'https', 'file'))
++        mock_get.assert_not_called()
++
++        self.assertEqual(b'{ "foo": "bar" }',
++                         urlfetch.get('https://example.com/template'))
++        mock_get.assert_called_once_with(
++            'https://example.com/template', stream=True, timeout=60)
++
++    def test_allowed_template_url_schemes_file_only_still_blocks_user(self):
++        cfg.CONF.set_override('allowed_template_url_schemes', ['file'])
++        mock_open = self.patchobject(urllib.request, 'urlopen')
++        mock_open.return_value = io.StringIO('{ "foo": "bar" }')
++
++        self.assertRaises(urlfetch.URLFetchError,
++                          urlfetch.get, 'http://example.com/template')
++        self.assertRaises(urlfetch.URLFetchError,
++                          urlfetch.get, 'file:///etc/profile')
++        mock_open.assert_not_called()
++
++        self.assertEqual(
++            '{ "foo": "bar" }',
++            urlfetch.get('file:///etc/profile',
++                         allowed_schemes=('http', 'https', 'file')))
++        mock_open.assert_called_once_with('file:///etc/profile')
++
++    def test_allowed_template_url_schemes_case_insensitive(self):
++        cfg.CONF.set_override('allowed_template_url_schemes', ['HTTPS'])
++        mock_get = self.patchobject(requests, 'get')
++        mock_get.return_value = Response(b'{ "foo": "bar" }')
++
++        self.assertEqual(b'{ "foo": "bar" }',
++                         urlfetch.get('https://example.com/template'))
+diff --git a/releasenotes/notes/allowed-template-url-schemes-b7e4c19a2d8f3051.yaml b/releasenotes/notes/allowed-template-url-schemes-b7e4c19a2d8f3051.yaml
+new file mode 100644
+index 000000000..f8eb497dc
+--- /dev/null
++++ b/releasenotes/notes/allowed-template-url-schemes-b7e4c19a2d8f3051.yaml
+@@ -0,0 +1,10 @@
++---
++features:
++  - |
++    Added the ``[DEFAULT] allowed_template_url_schemes`` configuration
++    option to restrict which URL schemes Heat permits when fetching
++    templates and nested template resources. It defaults to
++    ``['http', 'https', 'file']`` for backwards compatibility and can be
++    set to an empty list to disable all URL fetching (including remote
++    HTTP(S) templates and local ``file://`` templates from
++    ``environment.d``), or to a subset such as ``['https']``.
+-- 
+2.43.0
+
