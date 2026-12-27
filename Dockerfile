@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Atmosphere-Rebuild-Time: 2024-06-25T22:49:25Z
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2023.2@sha256:b3e9d7add8ec8147869ca2ba94a6787b7802bbee5841979fbf009dce622ffbea AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2023.2@sha256:7a118e2d5647ea868c2238a880aba9d415699025290daa66ea102b004c276b38 AS build
 RUN --mount=type=bind,from=heat,source=/,target=/src/heat,readwrite <<EOF bash -xe
 uv pip install \
     --constraint /upper-constraints.txt \
         /src/heat
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2023.2@sha256:ea801f5fb7b7202df2d7521b11a8c40be6f98c982e3cf171568f46e969a15aac
+FROM ghcr.io/vexxhost/python-base:2023.2@sha256:cffbd35aa99729a2331c572882409cedf6592040f843aa8836b7c4310f516ff3
 RUN \
     groupadd -g 42424 heat && \
     useradd -u 42424 -g 42424 -M -d /var/lib/heat -s /usr/sbin/nologin -c "Heat User" heat && \
